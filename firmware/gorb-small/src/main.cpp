@@ -210,6 +210,7 @@ struct TxItem {
   bool used;
   bool fromPc;
   bool isRelay;
+  uint8_t relayLimit;  // cancel the relay if more copies than this were heard
   uint8_t pending;  // mediums still to send on
   uint32_t hash;
   uint32_t notBefore;
@@ -237,6 +238,7 @@ static bool enqueue(const uint8_t *data, size_t len, bool fromPc, bool isRelay, 
       t.fromPc = fromPc;
       t.isRelay = isRelay;
       t.pending = mediums;
+      t.relayLimit = 2;
       t.hash = hash;
       t.notBefore = millis() + delayMs;
       t.len = len;
@@ -903,6 +905,41 @@ static void serviceMedia() {
 // here. The board's own station handles it, a connected computer gets a
 // copy, and it is relayed onto the radios (rule 2), which also bridges
 // Gorb Wi-Fi, ESP-NOW and LoRa together.
+// ---- smart relaying: hops from each recent requester to us ----------------
+struct GradEntry {
+  uint32_t key;  // hash of requester name + msg id
+  uint8_t cost;
+};
+static GradEntry gradient[64];
+static uint8_t gradNext = 0;
+
+static uint32_t gradKey(const std::string &who, uint32_t msgId) {
+  uint32_t h = 2166136261u ^ msgId;
+  for (char c : who) {
+    h ^= (uint8_t)c;
+    h *= 16777619u;
+  }
+  return h ? h : 1;
+}
+
+static void learnGradient(const std::string &who, uint32_t msgId, uint8_t cost) {
+  uint32_t k = gradKey(who, msgId);
+  for (auto &g : gradient)
+    if (g.key == k) {
+      if (cost < g.cost) g.cost = cost;
+      return;
+    }
+  gradient[gradNext] = {k, cost};
+  gradNext = (gradNext + 1) % (sizeof(gradient) / sizeof(gradient[0]));
+}
+
+static int gradientCost(const std::string &who, uint32_t msgId) {
+  uint32_t k = gradKey(who, msgId);
+  for (auto &g : gradient)
+    if (g.key == k) return g.cost;
+  return -1;
+}
+
 static uint8_t kissOut[1500 + 3];
 
 static void handleIncoming(uint8_t *buf, size_t len, uint8_t medium, int16_t rssi, int8_t snr4) {
@@ -937,16 +974,37 @@ static void handleIncoming(uint8_t *buf, size_t len, uint8_t medium, int16_t rss
     fetchReceive(pk);
   }
 
+  // Smart relaying: requests teach us how far we are from their sender.
+  if (pk.type == gorb::GET || pk.type == gorb::RESEND) learnGradient(pk.src, pk.msgId, pk.hops + 1);
+
   // Rule 2: repeat it for stations that can't hear the sender. Everyone on
   // the hotspot already heard a hotspot packet, so those only go to radio.
   if (relayOn && pk.ttl > 0 && !isLocalName(pk.src) && !isLocalName(pk.dst) && len <= 255) {
     uint8_t to = mediumsAvailable();
     if (medium == MED_LAN) to &= ~MED_LAN;
+    uint32_t air = radioOk ? radio.getTimeOnAir(len) / 1000 : 2;  // ms
+    uint32_t wait = random(50, 400) + air / 2;
+    uint8_t limit = 2;
+    bool skip = false;
+    bool reply = pk.type == gorb::DATA || pk.type == gorb::WAIT || pk.type == gorb::ERROR_PKT;
+    if (reply && pk.round == 0) {
+      // Replies follow the way back to the requester (radio lab finding):
+      // only stations on that path repeat, the nearest first, one per hop.
+      int cost = gradientCost(pk.dst, pk.msgId);
+      if (cost < 0 || cost > pk.ttl) {
+        skip = true;
+      } else {
+        limit = 1;
+        wait = random(20, 120) + cost * (100 + air * 3 / 2) + air / 2;
+      }
+    }
     buf[4] = pk.ttl - 1;
     buf[5] = (buf[5] & 0x80) | ((pk.hops + 1) & 0x7F);  // keep the "narrow" bit
-    uint32_t wait = random(50, 400);
-    if (radioOk) wait += radio.getTimeOnAir(len) / 2000;
-    if (to && enqueue(buf, len, false, true, h, wait, to)) statRelayed++;
+    if (!skip && to && enqueue(buf, len, false, true, h, wait, to)) {
+      for (auto &t : txq)
+        if (t.used && t.hash == h && t.isRelay) t.relayLimit = limit;
+      statRelayed++;
+    }
   }
 #ifdef LED_PIN
   digitalWrite(LED_PIN, LOW);
@@ -1065,7 +1123,7 @@ static void serviceTxQueue() {
   // Wi-Fi paths are fast: send everything that's due right away.
   for (auto &t : txq) {
     if (!t.used || (int32_t)(now - t.notBefore) < 0) continue;
-    if (t.isRelay && seenCount(t.hash) > 2) {  // two others already repeated it
+    if (t.isRelay && seenCount(t.hash) > t.relayLimit) {  // others already repeated it
       t.used = false;
       continue;
     }

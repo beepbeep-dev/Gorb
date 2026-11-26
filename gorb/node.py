@@ -96,6 +96,7 @@ class Node:
         motion_budget: int = media.DEFAULT_MOTION_BUDGET,
         hd_budget: int = media.DEFAULT_HD_BUDGET,
         echo: bool = True,
+        smart_relay: bool = True,
     ):
         if not CALLSIGN_RE.match(callsign):
             raise GorbError(f"bad callsign {callsign!r}")
@@ -116,6 +117,7 @@ class Node:
                 raise GorbError(f"bad gorb domain {domain!r} (use something like cats.gorb)")
             self.sites[domain] = Path(d).resolve()
         # On G.O.R.B Small the ESP32 relays by itself, even with no computer.
+        self.smart_relay = smart_relay
         self.relay = (relay and not getattr(transport, "relays_in_hardware", False)
                       and getattr(transport, "relay_useful", True))
         self.beacon_interval = beacon_interval
@@ -136,6 +138,8 @@ class Node:
         self._paced: set[tuple[str, int]] = set()  # requests that came through a relay
         self._cancelled: OrderedDict[tuple[str, int], bool] = OrderedDict()  # requester has it
         self._echo_answering: set[tuple[str, int]] = set()  # requests we answer from Echo
+        self._gradient: OrderedDict[tuple[str, int], int] = OrderedDict()  # hops to requester
+        self._relay_limit: dict[tuple, int] = {}  # relays waiting in our queue
         self._lock = threading.RLock()
         # Small things go first: requests, relays and short replies (pages,
         # picture previews) jump ahead of long replies (full pictures, video).
@@ -177,6 +181,11 @@ class Node:
                 _, _, pkt = self._txq.get(timeout=0.5)
             except queue.Empty:
                 continue
+            limit = self._relay_limit.pop(pkt.key, None)
+            if limit is not None:
+                if self._seen.get(pkt.key, 0) > limit:
+                    continue  # someone else repeated it while ours waited in the queue
+                self.stats["relayed"] += 1
             if pkt.type == PacketType.DATA and (pkt.dst, pkt.msg_id) in self._echo_answering \
                     and (pkt.dst, pkt.msg_id) in self._answered:
                 continue  # another station is already answering them from its copy
@@ -266,6 +275,7 @@ class Node:
                     if p.domain == pkt.src:
                         p.last_activity = now
         for_me = self._handle(pkt)
+        self._learn_gradient(pkt)
         if self.relay and not for_me and pkt.ttl > 0:
             self._schedule_relay(pkt)
 
@@ -408,16 +418,50 @@ class Node:
                         break
         log.info("pictures and videos ready")
 
+    # ------------------------------------------------------ smart relaying
+    # Radio lab finding: flooding (everyone repeats everything) was Gorb's
+    # biggest waste. Replies now follow a "gradient" back to the requester:
+    # when a request floods out, every station learns how many hops it is
+    # from the requester. A reply only gets repeated by stations that are on
+    # the way back, nearest-to-the-requester first; the rest stay quiet.
+    # Retries (round > 0) fall back to plain flooding so nothing gets stuck.
+    REPLY_TYPES = (PacketType.DATA, PacketType.WAIT, PacketType.ERROR)
+
+    def _learn_gradient(self, pkt: Packet) -> None:
+        if pkt.type not in (PacketType.GET, PacketType.RESEND):
+            return
+        key = (pkt.src, pkt.msg_id)
+        cost = pkt.hops + 1  # we are this many hops from the requester
+        with self._lock:
+            if cost < self._gradient.get(key, 99):
+                self._gradient[key] = cost
+                self._gradient.move_to_end(key)
+                while len(self._gradient) > 1000:
+                    self._gradient.popitem(last=False)
+
     def _schedule_relay(self, pkt: Packet) -> None:
-        # Rule 2: repeat packets for people who can't hear each other. Wait a
-        # random moment first; if other relays already repeated it, stay quiet.
+        # Rule 2: repeat packets for people who can't hear each other.
+        air = self.transport.airtime(len(pkt.payload) + 40)
+        limit = 2  # stay quiet if this many others already repeated it
+        delay = random.uniform(0.05, 0.4) + air * 0.5
+        if self.smart_relay and pkt.type in self.REPLY_TYPES and pkt.round == 0:
+            cost = self._gradient.get((pkt.dst, pkt.msg_id))
+            if cost is None or cost > pkt.ttl:
+                return  # not on the way back to the requester
+            # The station closest to the requester goes first; one repeat per
+            # hop is enough, so others cancel as soon as they hear it.
+            limit = 1
+            delay = random.uniform(0.02, 0.12) + cost * (0.1 + 1.5 * air) + air * 0.5
+
         def go():
-            if self._seen.get(pkt.key, 0) > 2:
+            if self._seen.get(pkt.key, 0) > limit:
                 return
-            self.stats["relayed"] += 1
+            with self._lock:
+                self._relay_limit[pkt.key] = limit  # re-checked right before sending
+                while len(self._relay_limit) > 2000:
+                    self._relay_limit.pop(next(iter(self._relay_limit)))
             self._queue(pkt.relayed())
 
-        delay = random.uniform(0.05, 0.4) + self.transport.airtime(len(pkt.payload) + 40) * 0.5
         threading.Timer(delay, go).start()
 
     # ---------------------------------------------------------------- hosting

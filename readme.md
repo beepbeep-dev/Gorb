@@ -223,14 +223,24 @@ automatically, so hosts are responsible for what they post.
 | `gorb esp32 --device PORT --small REGION` | set up an ESP32 board (e.g. as a standalone relay) |
 | `gorb --rules` | print the rules |
 
+## Smart relaying
+
+Relays don't blindly repeat everything. When a request travels out, every
+station learns how many hops it is from the person who asked. The reply then
+only gets repeated by stations on the way back, nearest first, one per hop.
+Stations off to the side or behind the host stay quiet. If a reply gets lost,
+the retry falls back to "everyone repeats". In the radio lab this was the
+biggest single win: about 2.5x less radio time and pages about 1.5x faster
+(see `lab/radio/sim/REPORT.md`).
+
 ## How the rules are built in
 
 1. **No NSFW/violent/adult content**: hosts refuse to send pages that trip the
    content filter and browsers refuse to show them (`gorb/rules.py`). This is a
    simple word filter, not real moderation.
-2. **Everyone helps**: every station relays packets it hears that aren't for it
-   (up to `--ttl` hops). It waits a random moment first and stays quiet if other
-   relays already repeated the packet.
+2. **Everyone helps**: every station relays packets that aren't for it. Replies
+   are repeated only by stations on the way back to the requester (smart
+   relaying, above), and a relay stays quiet if others already repeated the packet.
 3. **Golden rule**: stations listen before talking, back off while someone else
    transmits, and can't use more than half the airtime.
 4. **Vibecoded sites welcome**: anything that is HTML works.
